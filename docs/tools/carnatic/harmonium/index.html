@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Harmonium</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -88,6 +88,62 @@
     .key.active .kbd { color: #fff; border-color: rgba(255,255,255,0.3); }
     .gap { width: 26px; }
     .hint { color: #555; font-size: 0.8rem; text-align: center; max-width: 460px; line-height: 1.5; }
+
+    /* Keys never scroll, zoom, select text or show the long-press menu */
+    .keys, .key {
+      touch-action: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    body { touch-action: manipulation; }
+
+    /* One-time "tap to start" for touch devices (iPhone Safari needs a tap before audio plays) */
+    #unlock {
+      position: fixed; inset: 0; z-index: 10;
+      display: none; align-items: center; justify-content: center;
+      background: rgba(0,0,0,0.85);
+      font-size: 1.2rem; font-weight: 600; color: #fff;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #unlock.show { display: flex; }
+    #unlock span {
+      background: #1565c0; padding: 16px 28px; border-radius: 12px;
+    }
+
+    /* Phone layout: eight tall keys filling the screen */
+    @media (max-width: 640px) {
+      html, body { overflow: hidden; overscroll-behavior: none; }
+      #app {
+        height: 100vh; height: 100dvh;
+        padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+                 max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+      }
+      #controls {
+        flex-wrap: wrap; gap: 8px;
+        padding: 4px 0 10px; margin-bottom: 8px;
+      }
+      .control-group select { font-size: 16px; padding: 8px; } /* 16px stops iOS zooming on focus */
+      .oct-btn { padding: 9px 12px; }
+      .spacer { display: none; }
+      .home-link { order: -1; width: 100%; font-size: 0.8rem; }
+
+      .stage { gap: 8px; align-items: stretch; justify-content: stretch; }
+      .tagline { text-align: center; font-size: 0.8rem; }
+      .hint { display: none; }
+
+      .keys { flex: 1; min-height: 0; width: 100%; gap: 8px; align-items: stretch; }
+      .key-row { flex: 1; min-height: 0; gap: 4px; align-items: stretch; }
+      .row-label { display: none; }
+      .gap { width: 4px; flex-shrink: 0; }
+      .key {
+        flex: 1; min-width: 0; width: auto; height: auto;
+        padding-bottom: 18px; border-radius: 8px;
+      }
+      .key:hover { border-color: #333; }
+      .key .svara { font-size: 17px; }
+      .key .kbd { display: none; }
+    }
   </style>
 </head>
 <body>
@@ -126,6 +182,7 @@
       <p class="hint">Press &amp; hold a key (or pad) to sustain the note — keyboard, mouse, and touch all work.<br>Enable the <b>Lower</b> and <b>Upper</b> octaves from the buttons above if needed.</p>
     </div>
   </div>
+  <div id="unlock"><span>Tap to start</span></div>
 
   <script>
   (function () {
@@ -176,8 +233,29 @@
     let ctx = null;
     function audioCtx() {
       if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
-      if (ctx.state === 'suspended') ctx.resume();
+      if (ctx.state !== 'running') ctx.resume();
       return ctx;
+    }
+
+    // Let Web Audio play even with the iPhone's silent switch on (Safari 17+)
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+
+    // iPhone Safari only starts audio from a tap (touchend/click), not from touchstart,
+    // so touch devices get a one-time "Tap to start" that unlocks the audio.
+    const unlockEl = document.getElementById('unlock');
+    const isTouch = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+    function unlockAudio() {
+      const ac = audioCtx();
+      const buf = ac.createBuffer(1, 1, 22050);
+      const src = ac.createBufferSource();
+      src.buffer = buf;
+      src.connect(ac.destination);
+      src.start(0);
+      unlockEl.classList.remove('show');
+    }
+    if (isTouch) {
+      unlockEl.classList.add('show');
+      unlockEl.addEventListener('click', unlockAudio);
     }
 
     let saFreq = SA_FREQUENCIES['C3'];
@@ -241,7 +319,39 @@
     let elByKey = {};
     let itemByKey = {};
 
+    // Pointer (mouse/touch) tracking: each finger plays its own key, and sliding a
+    // finger across the keys moves the note to the key under it.
+    const downPointers = {}; // pointerId -> true while that finger/button is down
+    const held = {};         // pointerId -> key it is sounding
+
+    function heldElsewhere(key, exceptId) {
+      return Object.keys(held).some(function (id) { return id !== String(exceptId) && held[id] === key; });
+    }
+    function pointerPress(item, id) {
+      if (held[id] === item.key) return;
+      pointerRelease(id);
+      held[id] = item.key;
+      startVoice(item);
+      if (elByKey[item.key]) elByKey[item.key].classList.add('active');
+    }
+    function pointerRelease(id) {
+      const key = held[id];
+      if (key === undefined) return;
+      delete held[id];
+      if (heldElsewhere(key, id)) return;
+      stopVoice(key);
+      if (elByKey[key]) elByKey[key].classList.remove('active');
+    }
+    function pointerEnd(e) {
+      delete downPointers[e.pointerId];
+      pointerRelease(e.pointerId);
+    }
+    window.addEventListener('pointerup', pointerEnd);
+    window.addEventListener('pointercancel', pointerEnd);
+
     function buildKeyboard() {
+      Object.keys(held).forEach(function (id) { delete held[id]; });
+      stopAllVoices();
       keysEl.innerHTML = '';
       elByKey = {};
       itemByKey = {};
@@ -271,12 +381,20 @@
           rowEl.appendChild(el);
           elByKey[item.key] = el;
 
-          const press = function (e) { e.preventDefault(); startVoice(item); el.classList.add('active'); };
-          const release = function () { stopVoice(item.key); el.classList.remove('active'); };
-          el.addEventListener('pointerdown', press);
-          el.addEventListener('pointerup', release);
-          el.addEventListener('pointerleave', release);
-          el.addEventListener('pointercancel', release);
+          el.addEventListener('pointerdown', function (e) {
+            e.preventDefault();
+            // Touch captures the pointer to the first key; release it so sliding works
+            if (el.hasPointerCapture && el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+            downPointers[e.pointerId] = true;
+            pointerPress(item, e.pointerId);
+          });
+          el.addEventListener('pointerenter', function (e) {
+            if (downPointers[e.pointerId]) pointerPress(item, e.pointerId);
+          });
+          el.addEventListener('pointerleave', function (e) {
+            if (held[e.pointerId] === item.key) pointerRelease(e.pointerId);
+          });
+          el.addEventListener('contextmenu', function (e) { e.preventDefault(); });
         });
 
         keysEl.appendChild(rowEl);
@@ -300,6 +418,16 @@
     });
 
     function stopAllVoices() { Object.keys(voices).forEach(stopVoice); }
+
+    // Don't leave notes stuck on if the app is switched away mid-note
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) {
+        Object.keys(held).forEach(function (id) { delete held[id]; });
+        Object.keys(downPointers).forEach(function (id) { delete downPointers[id]; });
+        stopAllVoices();
+        Object.keys(elByKey).forEach(function (k) { elByKey[k].classList.remove('active'); });
+      }
+    });
 
     ragaSelect.addEventListener('change', function () { buildSvaras(); buildKeyboard(); });
     saSelect.addEventListener('change', function () {
